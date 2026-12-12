@@ -13,6 +13,8 @@ def parse_args():
     parser.add_argument("--results", type=str, required=True, help="Path to YOLO results.csv file")
     parser.add_argument("--output-dir", type=str, default="artifacts/lab03/metrics",
                         help="Directory for saving metric summaries and plots")
+    parser.add_argument("--mlflow-run-id", type=str, default=None,
+                        help="Existing MLflow Run ID to attach analysis artifacts to")
     return parser.parse_args()
 
 
@@ -138,6 +140,15 @@ def plot_main_metrics(df: pd.DataFrame, summary: dict, output_dir: Path) -> None
     print(f"Saved metric plots to: {output_dir}")
 
 
+def log_to_mlflow(output_dir: Path, run_id: str) -> None:
+    # адреса сервера береться з MLFLOW_TRACKING_URI
+    import mlflow
+
+    with mlflow.start_run(run_id=run_id):
+        mlflow.log_artifacts(str(output_dir), artifact_path="analysis")
+    print(f"Analysis artifacts logged to MLflow run: {run_id}")
+
+
 def main():
     args = parse_args()
     results_path = Path(args.results)
@@ -152,6 +163,9 @@ def main():
     summary = build_metric_summary(df)
     save_summary(summary, output_dir)
     plot_main_metrics(df, summary, output_dir)
+
+    if args.mlflow_run_id:
+        log_to_mlflow(output_dir, args.mlflow_run_id)
 
     print()
     print("Metric analysis completed")

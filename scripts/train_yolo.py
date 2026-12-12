@@ -2,10 +2,17 @@ from argparse import ArgumentParser
 from datetime import datetime
 from pathlib import Path
 import json
+import math
+import os
 import platform
+import subprocess
 import sys
 
-from ultralytics import YOLO
+import mlflow
+import pandas as pd
+from ultralytics import YOLO, settings
+
+MLFLOW_EXPERIMENT = "Construction-PPE-YOLO-Automated"
 
 
 def parse_args():
@@ -59,6 +66,76 @@ def save_run_metadata(run_dir: Path, args) -> None:
         json.dump(metadata, file, indent=4, ensure_ascii=False)
 
 
+def log_yolo_metrics(run_dir: Path) -> None:
+    results_path = run_dir / "results.csv"
+    if not results_path.exists():
+        raise FileNotFoundError(results_path)
+
+    df = pd.read_csv(results_path)
+    df.columns = df.columns.str.strip()
+
+    prefixes = {
+        "precision": "metrics/precision",
+        "recall": "metrics/recall",
+        "mAP50": "metrics/mAP50(",
+        "mAP50_95": "metrics/mAP50-95",
+    }
+    columns = {}
+    for metric_name, prefix in prefixes.items():
+        matches = [col for col in df.columns if col.lower().startswith(prefix.lower())]
+        if not matches:
+            raise ValueError(f"Metric {metric_name} not found in results.csv")
+        columns[metric_name] = matches[0]
+
+    for index, row in df.iterrows():
+        epoch = int(row["epoch"]) if "epoch" in df.columns else index + 1
+        for name, column in columns.items():
+            value = float(row[column])
+            if math.isfinite(value):
+                mlflow.log_metric(name, value, step=epoch)
+
+    best_idx = df[columns["mAP50_95"]].idxmax()
+    mlflow.log_metric("best_mAP50_95", float(df.loc[best_idx, columns["mAP50_95"]]))
+    if "epoch" in df.columns:
+        mlflow.log_metric("best_epoch", int(df.loc[best_idx, "epoch"]))
+    if "time" in df.columns:
+        mlflow.log_metric("train_time_s", float(df["time"].iloc[-1]))
+
+
+def log_yolo_artifacts(run_dir: Path) -> None:
+    artifact_files = {
+        "results.csv": "metrics",
+        "results.png": "plots",
+        "confusion_matrix.png": "plots",
+        "confusion_matrix_normalized.png": "plots",
+        "args.yaml": "metadata",
+        "run_metadata.json": "metadata",
+    }
+    for filename, destination in artifact_files.items():
+        path = run_dir / filename
+        if path.is_file():
+            mlflow.log_artifact(str(path), artifact_path=destination)
+
+    for filename in ["best.pt", "last.pt"]:
+        path = run_dir / "weights" / filename
+        if path.is_file():
+            mlflow.log_artifact(str(path), artifact_path="model")
+
+
+def get_git_commit() -> str:
+    result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    if result.returncode == 0:
+        return result.stdout.strip()
+    return "unknown"
+
+
+def get_git_dirty() -> str:
+    result = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True)
+    if result.returncode != 0:
+        return "unknown"
+    return str(bool(result.stdout.strip())).lower()
+
+
 def main():
     args = parse_args()
     data_path = Path(args.data)
@@ -78,27 +155,58 @@ def main():
     print(f"Device: {args.device}")
     print(f"Experiment name: {args.name}")
 
-    model = YOLO(args.model)
-    model.train(
-        data=str(data_path),
-        epochs=args.epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        device=args.device,
-        # відносний project ultralytics 8.4 кладе в runs/detect/, тому absolute
-        project=str(Path(args.project).absolute()),
-        name=args.name,
-        patience=args.patience,
-    )
+    # вбудована інтеграція ultralytics з mlflow вимкнена, логування своє
+    settings.update({"mlflow": False})
 
-    run_dir = Path(model.trainer.save_dir)
-    save_run_metadata(run_dir, args)
+    tracking_uri = os.environ["MLFLOW_TRACKING_URI"]
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    print(f"MLflow tracking URI: {tracking_uri}")
 
-    print()
-    print("Training completed")
-    print(f"Results saved to: {run_dir}")
-    print(f"Best model: {run_dir / 'weights' / 'best.pt'}")
-    print(f"Last model: {run_dir / 'weights' / 'last.pt'}")
+    with mlflow.start_run(run_name=args.name):
+        mlflow.log_params({
+            "model": args.model,
+            "epochs": args.epochs,
+            "imgsz": args.imgsz,
+            "batch": args.batch,
+            "device": args.device,
+            "patience": args.patience,
+        })
+        git_commit = get_git_commit()
+        mlflow.set_tags({
+            "dataset.name": "Construction-PPE-small",
+            "dataset.revision": git_commit,
+            "git.commit": git_commit,
+            "git.dirty": get_git_dirty(),
+            "model.family": "YOLO11",
+            "task": "object_detection",
+            "environment": "python-script",
+        })
+
+        model = YOLO(args.model)
+        model.train(
+            data=str(data_path),
+            epochs=args.epochs,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            device=args.device,
+            # відносний project ultralytics 8.4 кладе в runs/detect/, тому absolute
+            project=str(Path(args.project).absolute()),
+            name=args.name,
+            patience=args.patience,
+        )
+
+        run_dir = Path(model.trainer.save_dir)
+        save_run_metadata(run_dir, args)
+
+        log_yolo_metrics(run_dir)
+        log_yolo_artifacts(run_dir)
+
+        print()
+        print("Training completed")
+        print(f"Results saved to: {run_dir}")
+        print(f"Best model: {run_dir / 'weights' / 'best.pt'}")
+        print(f"MLflow Run ID: {mlflow.active_run().info.run_id}")
 
 
 if __name__ == "__main__":
