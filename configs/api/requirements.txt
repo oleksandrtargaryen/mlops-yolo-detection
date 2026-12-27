@@ -1,0 +1,5 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+python-multipart>=0.0.20,<1
+# ultralytics 8.4 при нерозпізнаному файлі підключає HEIF-плагін, без нього /predict дає 500
+pi-heif>=1.0,<2
